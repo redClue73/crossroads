@@ -18,7 +18,7 @@ jobs:
       - name: Install Buildozer
         run: |
           python -m pip install --upgrade pip
-          pip install buildozer cython virtualenv
+          pip install buildozer "cython==0.29.36" virtualenv
       - name: First run (downloads the SDK, may stop early)
         run: buildozer -v android debug || true
       - name: Add ready-made build-tools
@@ -29,7 +29,12 @@ jobs:
           cp -r "$SRC"/build-tools/* "$SDK/build-tools/"
           ls "$SDK/build-tools"
       - name: Build APK
-        run: buildozer -v android debug
+        shell: bash
+        run: buildozer -v android debug 2>&1 | tee build.log
+      - name: Show main errors
+        if: failure()
+        shell: bash
+        run: grep -n -i -E "error|traceback|exception|failed" build.log | grep -v "not resolved" | tail -40
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
