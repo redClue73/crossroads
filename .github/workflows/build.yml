@@ -19,6 +19,15 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           pip install buildozer cython virtualenv
+      - name: First run (downloads the SDK, may stop early)
+        run: buildozer -v android debug || true
+      - name: Add ready-made build-tools
+        run: |
+          SDK="$HOME/.buildozer/android/platform/android-sdk"
+          SRC="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          mkdir -p "$SDK/build-tools"
+          cp -r "$SRC"/build-tools/* "$SDK/build-tools/"
+          ls "$SDK/build-tools"
       - name: Build APK
         run: buildozer -v android debug
       - name: Upload APK
