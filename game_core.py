@@ -1,7 +1,8 @@
-"""CROSSROADS - title screen prototype (Python + Kivy, Android).
+"""CROSSROADS - the three-way road (Python + Kivy, Android).
 
-A detective stands on a road that splits into three paths.
-Only one path is open: the sign with START.
+Title mode: a detective stands on a road that splits in three.
+Press START and the same road becomes playable: hold the round button to
+walk, tap a path (left / middle / right) to choose where to go.
 """
 import base64
 import io
@@ -13,23 +14,39 @@ from kivy.app import App
 from kivy.clock import Clock
 from kivy.core.image import Image as CoreImage
 from kivy.core.window import Window
-from kivy.graphics import (Color, Ellipse, Line, Quad, Rectangle,
+from kivy.graphics import (Canvas, Color, Ellipse, Line, Quad, Rectangle,
                            RoundedRectangle, Triangle)
 from kivy.uix.behaviors import ButtonBehavior
 from kivy.uix.floatlayout import FloatLayout
 from kivy.uix.image import Image as UiImage
 from kivy.uix.label import Label
 from kivy.uix.widget import Widget
-from kivy.uix.screenmanager import FadeTransition, Screen, ScreenManager
 from kivy.utils import platform
 
 # --- settings you can change easily ------------------------------------
-CORE_VERSION = 1                        # bump when you publish a new game_core.py
+CORE_VERSION = 1                        # keep at 1: online copy always wins
 GAME_TITLE = "CROSSROADS"
 SUBTITLE = "choose your path"
 DESIGN_W, DESIGN_H = 360.0, 640.0      # all scene coordinates use this space
 HORIZON = 380.0                         # y of the horizon line
 JUNCTION = 255.0                        # y where the road splits in three
+START_Y = 40.0                          # hero's feet at the start
+STEM_END = 258.0                        # hero's feet when he reaches the junction
+STEM_TIME = 3.8                         # seconds of walking to reach the junction
+BRANCH_SPEED = 21.0                     # walking speed on a path (design units / s)
+
+# paths after the junction (centre lines, design coordinates)
+BRANCHES = {
+    "left": [(180, 258), (176, 268), (172, 280), (67, 371)],
+    "mid": [(180, 258), (180, 366)],
+    "right": [(180, 258), (184, 268), (188, 280), (293, 371)],
+}
+# the road surface of each path as (outer start, outer end, inner start, inner end)
+WEDGES = {
+    "left": ((158, 262), (40, 365), (180, 300), (95, 376)),
+    "right": ((202, 262), (320, 365), (180, 300), (265, 376)),
+    "mid": ((158, 255), (176, 368), (202, 255), (184, 368)),
+}
 
 # --- pictures are stored inside this file (no extra files, no fonts needed) ---
 # The Persian name is pre-rendered as a picture, so it always shows correctly.
@@ -41,11 +58,52 @@ def _texture(b64):
     return CoreImage(io.BytesIO(base64.b64decode(b64)), ext="png").texture
 
 
-
 def lerp(a, b, f):
     return a + (b - a) * f
 
 
+def clamp(v, lo=0.0, hi=1.0):
+    return lo if v < lo else hi if v > hi else v
+
+
+def mix(c1, c2, f):
+    return (lerp(c1[0], c2[0], f), lerp(c1[1], c2[1], f), lerp(c1[2], c2[2], f))
+
+
+def poly_len(pts):
+    return sum(math.hypot(b[0] - a[0], b[1] - a[1]) for a, b in zip(pts, pts[1:]))
+
+
+PATH_LEN = {k: poly_len(v) for k, v in BRANCHES.items()}
+
+
+def poly_point(pts, f):
+    """Point at fraction f of the polyline length -> (x, y, angle)."""
+    d = clamp(f) * poly_len(pts)
+    last = len(pts) - 2
+    for i, (a, b) in enumerate(zip(pts, pts[1:])):
+        l = math.hypot(b[0] - a[0], b[1] - a[1])
+        if d <= l or i == last:
+            k = clamp(d / l) if l else 0.0
+            return (lerp(a[0], b[0], k), lerp(a[1], b[1], k),
+                    math.atan2(b[1] - a[1], b[0] - a[0]))
+        d -= l
+
+
+def scale_at(y):
+    """How big the hero looks when his feet are at design height y."""
+    if y <= STEM_END:
+        return 1.0 - 0.8 * (y - START_Y) / (STEM_END - START_Y)
+    return 0.2 - 0.13 * clamp((y - STEM_END) / (371.0 - STEM_END))
+
+
+def road_color(y):
+    return mix((0.12, 0.13, 0.17), (0.20, 0.20, 0.26), clamp(y / 372.0) ** 0.85)
+
+
+# ======================================================================
+#  small widgets
+# ======================================================================
 class StartSign(ButtonBehavior, Label):
     """Wooden sign button."""
 
@@ -89,6 +147,47 @@ class NameSign(ButtonBehavior, Widget):
 
     def _state(self, *args):
         self._col.rgba = (1, 1, 1, 0.6) if self.state == "down" else (1, 1, 1, 1)
+
+
+class WalkButton(ButtonBehavior, Widget):
+    """Round 'hold to walk' button."""
+
+    def __init__(self, **kw):
+        super().__init__(**kw)
+        with self.canvas:
+            self._glow_c = Color(1, 0.78, 0.35, 0.25)
+            self._glow = Ellipse(pos=self.pos, size=self.size)
+            self._rim_c = Color(0.95, 0.72, 0.36, 1)
+            self._rim = Ellipse(pos=self.pos, size=self.size)
+            self._fill_c = Color(0.10, 0.11, 0.16, 0.95)
+            self._fill = Ellipse(pos=self.pos, size=self.size)
+            self._ico_c = Color(1, 0.88, 0.6, 1)
+            self._ico1 = Line(points=[0, 0, 0, 0, 0, 0], width=2)
+            self._ico2 = Line(points=[0, 0, 0, 0, 0, 0], width=2)
+        self._pulse = 0.0
+        self.bind(pos=self._update, size=self._update, state=self._update)
+
+    def pulse(self, t):
+        self._pulse = 0.5 + 0.5 * math.sin(t * 3.2)
+        self._update()
+
+    def _update(self, *args):
+        x, y = self.pos
+        w, h = self.size
+        down = self.state == "down"
+        g = (0.10 + 0.14 * self._pulse) * w * (1.6 if down else 1.0)
+        self._glow.pos, self._glow.size = (x - g, y - g), (w + 2 * g, h + 2 * g)
+        self._glow_c.a = 0.55 if down else 0.22
+        self._rim.pos, self._rim.size = (x, y), (w, h)
+        i = w * 0.06
+        self._fill.pos, self._fill.size = (x + i, y + i), (w - 2 * i, h - 2 * i)
+        self._fill_c.rgba = (0.36, 0.24, 0.10, 0.97) if down else (0.10, 0.11, 0.16, 0.95)
+        self._ico_c.rgba = (1, 0.95, 0.75, 1) if down else (1, 0.88, 0.6, 1)
+        cx, cy = x + w / 2.0, y + h / 2.0
+        a = w * 0.2
+        self._ico1.points = [cx - a, cy - a * 0.15, cx, cy + a * 0.85, cx + a, cy - a * 0.15]
+        self._ico2.points = [cx - a, cy - a * 1.15, cx, cy - a * 0.15, cx + a, cy - a * 1.15]
+        self._ico1.width = self._ico2.width = max(1.5, w * 0.055)
 
 
 class DogPopup(FloatLayout):
@@ -143,32 +242,81 @@ class DogPopup(FloatLayout):
         return True
 
 
-class TitleScene(FloatLayout):
-    """Draws the whole title scene with canvas instructions."""
+# ======================================================================
+#  the road scene
+# ======================================================================
+class RoadScene(FloatLayout):
+    """Draws the whole scene with canvas instructions and runs the walking game."""
 
-    def __init__(self, on_start, **kw):
+    def __init__(self, **kw):
         super().__init__(**kw)
         self.t = 0.0
         rnd = random.Random(7)
-        self.stars = [(rnd.random(), rnd.random(), rnd.random() * 6.28) for _ in range(46)]
-        self.trees = [(i, rnd.randint(16, 40)) for i in range(-18, 380, 18)]
+        self.stars = [(rnd.random(), rnd.random(), rnd.random() * 6.28) for _ in range(60)]
+        self.flies = [(rnd.random(), rnd.random(), rnd.random() * 6.28, rnd.random() * 6.28)
+                      for _ in range(14)]
+        self.clouds = [(rnd.random(), 0.25 + 0.7 * rnd.random(), 70 + 90 * rnd.random(),
+                        7 + 9 * rnd.random(), 0.01 + 0.012 * rnd.random()) for _ in range(5)]
+        self.seed = 11
+
+        # game state
+        self.mode = "title"          # "title" or "play"
+        self.state = "play"          # play / arrived / fadeout / fadein
+        self.stage = "stem"          # stem (before the junction) or branch
+        self.u = 0.0
+        self.choice = "mid"
+        self.phase = 0.0
+        self.walk_amt = 0.0
+        self.title_a = 1.0
+        self.hud_a = 0.0
+        self.hint_t = 99.0
+        self.hint_a = 0.0
+        self.toast_a = 0.0
+        self.fade = 0.0
+        self.timer = 0.0
+        self.wait_popup = False
+        self.need_release = False
+        self.popup = None
+
+        # drawing layers, bottom to top
+        self._cv_sky = Canvas()
+        self._cv_skyfx = Canvas()
+        self._cv_fg = Canvas()
+        self._cv_fx = Canvas()
+        self._cv_vig = Canvas()
+        for c in (self._cv_sky, self._cv_skyfx, self._cv_fg, self._cv_fx, self._cv_vig):
+            self.canvas.before.add(c)
+
+        # widgets
         self.sign = StartSign(text="START", bold=True, color=(1, 0.93, 0.75, 1),
                               halign="center", valign="middle")
-        self.sign.bind(on_release=lambda *a: on_start())
+        self.sign.bind(on_release=lambda *a: self.enter_play())
         self.soon_l = NameSign(_texture(NAME_PNG))
         self.soon_l.bind(on_release=lambda *a: self.show_dog())
-        self.popup = None
         self.soon_r = Label(text="SOON", color=(0.62, 0.64, 0.7, 1), halign="center", valign="middle")
         self.title = Label(text=GAME_TITLE, bold=True, color=(1, 0.93, 0.8, 1),
                            halign="center", valign="middle")
         self.sub = Label(text=SUBTITLE, color=(0.95, 0.78, 0.5, 1),
                          halign="center", valign="middle")
-        for w in (self.title, self.sub, self.soon_l, self.soon_r, self.sign):
+        self.hint = Label(text="Tap a path to choose\nHold the button to walk",
+                          color=(1, 0.93, 0.75, 1), halign="center", valign="middle")
+        self.toast = Label(text="To be continued...", bold=True, color=(1, 0.93, 0.75, 1),
+                           halign="center", valign="middle")
+        self.walk_btn = WalkButton()
+        self.back_btn = StartSign(text="BACK", bold=True, color=(1, 0.93, 0.75, 1),
+                                  halign="center", valign="middle")
+        self.back_btn.bind(on_release=lambda *a: self.exit_play())
+        for w in (self.title, self.sub, self.soon_l, self.soon_r, self.sign,
+                  self.hint, self.toast, self.walk_btn, self.back_btn):
             self.add_widget(w)
+        for w in (self.hint, self.toast, self.walk_btn, self.back_btn):
+            w.opacity = 0
+
         self.bind(pos=self._relayout, size=self._relayout)
         self._relayout()
         Clock.schedule_interval(self.tick, 1 / 30.0)
 
+    # ----- dog popup ---------------------------------------------------
     def show_dog(self):
         if self.popup is not None:
             return
@@ -215,40 +363,391 @@ class TitleScene(FloatLayout):
         self._place(self.sign, 95, 418, 170, 54, 28)
         self._place(self.soon_l, 24, 384, 80, 26, 14)
         self._place(self.soon_r, 256, 384, 80, 26, 14)
-        self.redraw()
+        self._place(self.walk_btn, 250, 34, 70, 70)
+        self._place(self.back_btn, 12, 596, 76, 32, 14)
+        for w in (self.sign, self.walk_btn, self.back_btn):
+            w._vis = None            # re-apply visibility after a resize
+        self._place(self.hint, 20, 500, 320, 50, 15)
+        self._place(self.toast, 20, 470, 320, 50, 26)
+        self._draw_sky()
+        self._draw_fg()
+        self._draw_vignette()
+        self._draw_skyfx()
+        self._draw_fx()
 
-    # ----- animation ---------------------------------------------------
+    # ----- game flow ---------------------------------------------------
+    def enter_play(self):
+        if self.mode == "play":
+            return
+        self.mode = "play"
+        self.reset_hero()
+        self.hint_t = 0.0
+
+    def exit_play(self):
+        if self.mode != "play":
+            return
+        self.close_popup()
+        self.mode = "title"
+        self.reset_hero()
+
+    def reset_hero(self):
+        self.state = "play"
+        self.stage = "stem"
+        self.u = 0.0
+        self.walk_amt = 0.0
+        self.toast_a = 0.0
+        self.wait_popup = False
+
+    def hero_f(self):
+        """Fraction of the branch walked (0 on the stem)."""
+        if self.stage != "branch":
+            return 0.0
+        return 1.2 * self.u - 0.2 * self.u * self.u
+
+    def hero_pos(self):
+        """(x, y, scale) of the hero's feet in design coordinates."""
+        if self.stage == "stem":
+            k = 1.6
+            f = (1 - 1 / (1 + k * self.u)) / (1 - 1 / (1 + k))
+            y = lerp(START_Y, STEM_END, f)
+            return 180.0, y, scale_at(y)
+        x, y, _ = poly_point(BRANCHES[self.choice], self.hero_f())
+        return x, y, scale_at(y)
+
+    def on_touch_down(self, touch):
+        if super().on_touch_down(touch):
+            return True
+        if (self.mode == "play" and self.state == "play" and self.popup is None
+                and self.stage == "stem" and self.hud_a > 0.5):
+            s, ox, oy = self._metrics()
+            tx = (touch.x - ox) / s
+            self.choice = "left" if tx < 125 else ("right" if tx > 235 else "mid")
+            return True
+        return False
+
     def tick(self, dt):
+        dt = min(dt, 0.1)
         self.t += dt
-        self.redraw()
+        self._logic(dt)
+        self._ui(dt)
+        self._draw_skyfx()
+        self._draw_fx()
 
-    def redraw(self):
+    def _logic(self, dt):
+        if self.need_release and self.walk_btn.state != "down":
+            self.need_release = False
+        want = (self.mode == "play" and self.state == "play" and self.popup is None
+                and not self.need_release and self.walk_btn.state == "down")
+        self.walk_amt += ((1.0 if want else 0.0) - self.walk_amt) * min(1.0, dt * 9.0)
+        if want:
+            self.phase += dt * 8.5
+            if self.stage == "stem":
+                self.u += dt / STEM_TIME
+                if self.u >= 1.0:
+                    self.stage, self.u = "branch", 0.0
+            else:
+                self.u += dt * BRANCH_SPEED / PATH_LEN[self.choice]
+                if self.u >= 1.0:
+                    self.u = 1.0
+                    self._arrive()
+        elif self.state == "arrived":
+            if self.wait_popup and self.popup is None:
+                self.wait_popup = False
+                self.timer = 0.0
+            if not self.wait_popup:
+                self.timer += dt
+                if self.timer >= 2.0:
+                    self.toast_a = 0.0
+                    self.state = "fadeout"
+        elif self.state == "fadeout":
+            self.fade = min(1.0, self.fade + dt * 2.2)
+            if self.fade >= 1.0:
+                self.reset_hero()
+                self.state = "fadein"
+        elif self.state == "fadein":
+            self.fade = max(0.0, self.fade - dt * 1.8)
+            if self.fade <= 0.0:
+                self.state = "play"
+        if self.state == "arrived" and not self.wait_popup and self.choice != "left":
+            self.toast_a = min(1.0, self.toast_a + dt * 3.0)
+
+    def _arrive(self):
+        self.state = "arrived"
+        self.timer = 0.0
+        self.walk_amt = 0.0
+        self.need_release = True          # lift the finger before walking again
+        if self.choice == "left":
+            self.wait_popup = True
+            self.show_dog()
+
+    def _park(self, w, visible):
+        """Hidden buttons are moved off screen so they never swallow touches."""
+        if getattr(w, "_vis", None) == visible:
+            return
+        w._vis = visible
+        if visible:
+            if w.pos[0] < -1000 and getattr(w, "_home", None):
+                w.pos = w._home
+        else:
+            w._home = tuple(w.pos)
+            w.pos = (-5000, -5000)
+
+    def _ui(self, dt):
+        k = min(1.0, dt * 5.0)
+        self.title_a += ((1.0 if self.mode == "title" else 0.0) - self.title_a) * k
+        self.hud_a += ((1.0 if self.mode == "play" else 0.0) - self.hud_a) * k
+        for w in (self.title, self.sub, self.sign):
+            w.opacity = self.title_a
+        self.walk_btn.opacity = self.hud_a
+        self.back_btn.opacity = self.hud_a
+        self._park(self.sign, self.title_a > 0.5)
+        self._park(self.walk_btn, self.hud_a > 0.5)
+        self._park(self.back_btn, self.hud_a > 0.5)
+        if self.walk_amt > 0.5:
+            self.hint_t = max(self.hint_t, 5.0)
+        self.hint_t += dt if self.mode == "play" else 0.0
+        self.hint.opacity = self.hud_a * clamp(1.0 - (self.hint_t - 6.0) / 1.5)
+        self.toast.opacity = self.toast_a
+        self.walk_btn.pulse(self.t)
+
+    # ==================================================================
+    #  drawing: static layers (redrawn only when the size changes)
+    # ==================================================================
+    def _draw_sky(self):
+        s, ox, oy = self._metrics()
+        W, H = self.size
+        hy = self.Y(HORIZON)
+        g = self._cv_sky
+        g.clear()
+        with g:
+            bands = 44
+            top, mid, low = (0.02, 0.03, 0.12), (0.26, 0.12, 0.30), (0.96, 0.52, 0.28)
+            sky_h = self.y + H - hy
+            for i in range(bands):
+                f = i / float(bands)
+                c = mix(low, mid, clamp(f * 2.2)) if f < 0.45 else mix(mid, top, clamp((f - 0.45) / 0.55))
+                Color(c[0], c[1], c[2], 1)
+                Rectangle(pos=(self.x, hy + sky_h * f), size=(W, sky_h / bands + 1))
+            # warm glow hugging the horizon
+            for k in range(6):
+                Color(1.0, 0.62, 0.32, 0.07)
+                Ellipse(pos=(self.X(-40 - 20 * k), hy - 10 * s),
+                        size=((440 + 40 * k) * s, (46 + 22 * k) * s))
+
+    def _draw_vignette(self):
+        W, H = self.size
+        g = self._cv_vig
+        g.clear()
+        with g:
+            n = 14
+            for i in range(n):
+                a = 0.26 * (1 - i / float(n)) ** 2
+                Color(0, 0, 0, a)
+                d = W * 0.05
+                dw = d / n * 2.2
+                Rectangle(pos=(self.x + i * dw, self.y), size=(dw, H))
+                Rectangle(pos=(self.x + W - (i + 1) * dw, self.y), size=(dw, H))
+                dh = H * 0.045 / n
+                Rectangle(pos=(self.x, self.y + H - (i + 1) * dh), size=(W, dh))
+                Rectangle(pos=(self.x, self.y + i * dh), size=(W, dh))
+
+    def _pine(self, cx, base, h, w, col):
+        X, Y = self.X, self.Y
+        s = self._metrics()[0]
+        Color(col[0], col[1], col[2], 1)
+        for k, (hw, y0, y1) in enumerate(((1.0, 0.0, 0.52), (0.78, 0.28, 0.78), (0.52, 0.55, 1.0))):
+            Triangle(points=[X(cx - w * hw / 2.0), Y(base + h * y0),
+                             X(cx), Y(base + h * y1),
+                             X(cx + w * hw / 2.0), Y(base + h * y0)])
+        Rectangle(pos=(X(cx - 1.2), Y(base - 4)), size=(2.4 * s, 5 * s))
+
+    def _draw_fg(self):
+        s, ox, oy = self._metrics()
+        X, Y = self.X, self.Y
+        W, H = self.size
+        hy = Y(HORIZON)
+        rnd = random.Random(self.seed)
+        ybot = -oy / s - 3.0                    # design y of the bottom edge of the screen
+        lx = lambda y: 40 + 118 * y / 262.0     # stem edges
+        rx = lambda y: 320 - 118 * y / 262.0
+        g = self._cv_fg
+        g.clear()
+        with g:
+            # --- far mountains ---
+            Color(0.20, 0.13, 0.27, 1)
+            x = -30
+            while x < 400:
+                h = rnd.randint(34, 88)
+                Triangle(points=[X(x), hy, X(x + 52), Y(HORIZON + h), X(x + 118), hy])
+                x += rnd.randint(46, 70)
+            Color(0.13, 0.10, 0.20, 1)
+            x = -30
+            while x < 400:
+                h = rnd.randint(20, 52)
+                Triangle(points=[X(x), hy, X(x + 40), Y(HORIZON + h), X(x + 92), hy])
+                x += rnd.randint(34, 52)
+            # --- ground ---
+            n = 16
+            top_c, bot_c = (0.07, 0.10, 0.10), (0.025, 0.03, 0.045)
+            for i in range(n):
+                f = i / float(n)
+                c = mix(top_c, bot_c, f ** 0.8)
+                Color(c[0], c[1], c[2], 1)
+                y_hi = hy - (hy - self.y) * f
+                y_lo = hy - (hy - self.y) * (i + 1) / float(n)
+                Rectangle(pos=(self.x, y_lo), size=(W, y_hi - y_lo + 1))
+            # --- tree rows (back lighter, front darker) ---
+            for row, (col, step, hmin, hmax, base) in enumerate((
+                    ((0.07, 0.07, 0.13), 14, 22, 46, HORIZON - 2),
+                    ((0.04, 0.05, 0.09), 19, 18, 40, HORIZON - 5))):
+                x = -12 + 7 * row
+                while x < 380:
+                    self._pine(x, base, rnd.randint(hmin, hmax), rnd.randint(12, 20), col)
+                    x += step + rnd.randint(-2, 3)
+            # haze at the horizon
+            for k in range(7):
+                Color(0.85, 0.50, 0.40, 0.06)
+                Rectangle(pos=(self.x, hy - 4 * k * s), size=(W, 5 * s))
+            # --- grass tufts and rocks beside the road ---
+            for _ in range(120):
+                y = rnd.uniform(max(ybot, -10), 330)
+                near = 1.0 - clamp(y / 380.0) * 0.75
+                side = rnd.choice((-1, 1))
+                off = rnd.uniform(14, 120)
+                x = (lx(y) - off) if side < 0 else (rx(y) + off)
+                if x < -20 or x > 380 or (y > 250 and 60 < x < 300):
+                    continue
+                c = mix((0.05, 0.12, 0.08), (0.03, 0.06, 0.06), clamp(y / 340.0))
+                Color(c[0], c[1], c[2], 1)
+                hh = (5 + 8 * rnd.random()) * near
+                ww = 2.4 * near
+                for dx in (-ww, 0, ww):
+                    Triangle(points=[X(x + dx - ww * 0.6), Y(y), X(x + dx + rnd.uniform(-1, 1)), Y(y + hh),
+                                     X(x + dx + ww * 0.6), Y(y)])
+            for _ in range(14):
+                y = rnd.uniform(max(ybot, -5), 200)
+                side = rnd.choice((-1, 1))
+                x = (lx(y) - rnd.uniform(14, 40)) if side < 0 else (rx(y) + rnd.uniform(14, 40))
+                near = 1.0 - clamp(y / 380.0) * 0.75
+                Color(0.15, 0.16, 0.20, 1)
+                Ellipse(pos=(X(x), Y(y)), size=(9 * near * s, 5 * near * s))
+            # --- road shoulder (dirt), then asphalt ---
+            nb = 18
+            for i in range(nb):
+                ya = ybot + (262 - ybot) * i / float(nb)
+                yb = ybot + (262 - ybot) * (i + 1) / float(nb) + 0.6
+                c = mix((0.17, 0.14, 0.13), (0.27, 0.24, 0.25), clamp(ya / 262.0))
+                Color(c[0], c[1], c[2], 1)
+                Quad(points=[X(lx(ya) - 7), Y(ya), X(rx(ya) + 7), Y(ya), X(rx(yb) + 7), Y(yb), X(lx(yb) - 7), Y(yb)])
+            for i in range(nb):
+                ya = ybot + (262 + 7 - ybot) * i / float(nb)
+                yb = ybot + (262 + 7 - ybot) * (i + 1) / float(nb) + 0.6
+                c = road_color(ya)
+                Color(c[0], c[1], c[2], 1)
+                Quad(points=[X(lx(ya)), Y(ya), X(rx(ya)), Y(ya), X(rx(yb)), Y(yb), X(lx(yb)), Y(yb)])
+            for key in ("mid", "left", "right"):
+                a0, a1, b0, b1 = WEDGES[key]
+                ns = 6
+                for i in range(ns):
+                    t0, t1 = i / float(ns), (i + 1) / float(ns) + 0.02
+                    p = lambda q0, q1, t: (lerp(q0[0], q1[0], t), lerp(q0[1], q1[1], t))
+                    A0, A1, B0, B1 = p(a0, a1, t0), p(a0, a1, t1), p(b0, b1, t0), p(b0, b1, t1)
+                    c = road_color((A0[1] + B0[1]) / 2.0)
+                    Color(c[0], c[1], c[2], 1)
+                    Quad(points=[X(A0[0]), Y(A0[1]), X(B0[0]), Y(B0[1]), X(B1[0]), Y(B1[1]), X(A1[0]), Y(A1[1])])
+            # asphalt speckle and cracks
+            for _ in range(90):
+                y = rnd.uniform(max(ybot, 0), 255)
+                x = rnd.uniform(lx(y) + 4, rx(y) - 4)
+                near = 1.0 - clamp(y / 300.0) * 0.7
+                Color(1, 1, 1, rnd.uniform(0.03, 0.09))
+                Rectangle(pos=(X(x), Y(y)), size=(rnd.uniform(1, 3) * near * s, rnd.uniform(1, 2) * near * s))
+            Color(0.05, 0.05, 0.07, 0.85)
+            for _ in range(6):
+                y = rnd.uniform(max(ybot, 0), 200)
+                x = rnd.uniform(lx(y) + 20, rx(y) - 20)
+                near = 1.0 - clamp(y / 300.0) * 0.7
+                pts = [x, y, x + rnd.uniform(-9, 9) * near, y + 7 * near,
+                       x + rnd.uniform(-14, 14) * near, y + 11 * near]
+                Line(points=[X(pts[0]), Y(pts[1]), X(pts[2]), Y(pts[3]), X(pts[4]), Y(pts[5])],
+                     width=max(1.0, 1.1 * near * s))
+            # puddles that reflect the sunset
+            for px, py, pw in ((132, 118, 44), (232, 176, 30), (170, 64, 56)):
+                near = 1.0 - clamp(py / 300.0) * 0.7
+                Color(0.80, 0.45, 0.33, 0.22)
+                Ellipse(pos=(X(px), Y(py)), size=(pw * near * s * 1.2, 9 * near * s))
+                Color(1, 0.85, 0.7, 0.18)
+                Ellipse(pos=(X(px) + 4 * s, Y(py) + 3 * near * s), size=(pw * near * s * 0.6, 3 * near * s))
+            # road edge lines
+            Color(0.60, 0.62, 0.70, 0.95)
+            for pts in ([lx(ybot), ybot, 158, 262], [rx(ybot), ybot, 202, 262], [158, 262, 40, 365],
+                        [202, 262, 320, 365], [180, 300, 95, 376], [180, 300, 265, 376],
+                        [158, JUNCTION, 176, 368], [202, JUNCTION, 184, 368]):
+                Line(points=[X(pts[0]), Y(pts[1]), X(pts[2]), Y(pts[3])], width=1.6 * s)
+            # centre dashes
+            Color(0.93, 0.84, 0.48, 0.92)
+            for k in range(9):
+                ya = JUNCTION * (1 - 0.82 ** k)
+                yb = JUNCTION * (1 - 0.82 ** (k + 0.45))
+                Line(points=[X(180), Y(ya), X(180), Y(yb)], width=max(1.0, (5 - 0.45 * k) * s))
+            for ya in (278, 306, 334):
+                Line(points=[X(180), Y(ya), X(180), Y(ya + 12)], width=1.6 * s)
+            # roadside reflector posts
+            for k in range(1, 10):
+                y = 262 * (1 - 0.8 ** k)
+                sc = 1 - 0.8 * (y - 40) / 218.0 if y > 40 else 1.0 + (40 - y) / 120.0
+                sc = max(sc, 0.16)
+                for side in (-1, 1):
+                    x = (lx(y) - 14 * sc) if side < 0 else (rx(y) + 14 * sc)
+                    Color(0.82, 0.83, 0.88, 1)
+                    Rectangle(pos=(X(x - 1.5 * sc), Y(y)), size=(3 * sc * s, 15 * sc * s))
+                    Color(0.85, 0.15, 0.15, 1)
+                    Rectangle(pos=(X(x - 1.5 * sc), Y(y + 10 * sc)), size=(3 * sc * s, 4 * sc * s))
+            # lamp posts
+            for px in (70, 290):
+                Color(0.09, 0.09, 0.12, 1)
+                Ellipse(pos=(X(px - 9), Y(104)), size=(18 * s, 7 * s))
+                Line(points=[X(px), Y(108), X(px), Y(200)], width=3.2 * s)
+                arm = 14 if px < 180 else -14
+                Line(points=[X(px), Y(200), X(px + arm), Y(204)], width=2.4 * s)
+                RoundedRectangle(pos=(X(px + arm - 7), Y(199)), size=(14 * s, 8 * s), radius=[3 * s])
+            # signposts and planks
+            Color(0.28, 0.18, 0.10, 1)
+            Line(points=[X(180), Y(368), X(180), Y(420)], width=4.2 * s)
+            Line(points=[X(64), Y(372), X(64), Y(384)], width=3 * s)
+            Line(points=[X(296), Y(372), X(296), Y(384)], width=3 * s)
+            for bx in (24, 256):
+                Color(0.12, 0.13, 0.17, 1)
+                RoundedRectangle(pos=(X(bx), Y(384)), size=(80 * s, 26 * s), radius=[6 * s])
+                Color(0.30, 0.32, 0.40, 1)
+                Line(points=[X(bx + 6), Y(409), X(bx + 74), Y(409)], width=1.2 * s)
+            # big dark bushes in the bottom corners (depth)
+            Color(0.02, 0.045, 0.04, 1)
+            for (bx, by, bw, bh) in ((-46, -28, 120, 86), (-6, 8, 70, 52), (-50, 40, 64, 62),
+                                     (286, -28, 120, 86), (296, 8, 70, 52), (346, 40, 64, 62)):
+                Ellipse(pos=(X(bx), Y(by)), size=(bw * s, bh * s))
+            Color(0.04, 0.08, 0.06, 1)
+            for (bx, by, bw, bh) in ((-30, -10, 60, 40), (330, -10, 60, 40)):
+                Ellipse(pos=(X(bx), Y(by)), size=(bw * s, bh * s))
+
+    # ==================================================================
+    #  drawing: animated layers
+    # ==================================================================
+    def _draw_skyfx(self):
         s, ox, oy = self._metrics()
         W, H = self.size
         X, Y, t = self.X, self.Y, self.t
-        horizon_y = Y(HORIZON)
-        cv = self.canvas.before
-        cv.clear()
-        with cv:
-            # sky gradient
-            bands = 26
-            top = (0.03, 0.04, 0.15)
-            low = (0.80, 0.36, 0.22)
-            sky_h = self.y + H - horizon_y
-            for i in range(bands):
-                f = (i / float(bands)) ** 0.55
-                Color(lerp(low[0], top[0], f), lerp(low[1], top[1], f), lerp(low[2], top[2], f), 1)
-                Rectangle(pos=(self.x, horizon_y + sky_h * i / bands),
-                          size=(W, sky_h / bands + 1))
-            # stars
+        hy = Y(HORIZON)
+        sky_h = self.y + H - hy
+        g = self._cv_skyfx
+        g.clear()
+        with g:
             for sx, sy, ph in self.stars:
                 a = 0.35 + 0.4 * math.sin(t * 2.0 + ph)
                 Color(1, 1, 0.95, max(0.05, a) * (0.4 + 0.6 * sy))
-                Ellipse(pos=(self.x + sx * W, horizon_y + sy * sky_h * 0.95),
-                        size=(2 * s + 1, 2 * s + 1))
-            # moon with glow
+                Ellipse(pos=(self.x + sx * W, hy + sy * sky_h * 0.95), size=(2 * s + 1, 2 * s + 1))
             mx, my = X(285), Y(560)
-            for k, al in ((46, .05), (38, .08), (30, .12)):
+            for k, al in ((58, .04), (46, .05), (38, .08), (30, .12)):
                 Color(1, .95, .8, al)
                 Ellipse(pos=(mx - k * s, my - k * s), size=(2 * k * s, 2 * k * s))
             Color(.98, .95, .82, 1)
@@ -256,121 +755,214 @@ class TitleScene(FloatLayout):
             Color(.88, .84, .7, 1)
             Ellipse(pos=(mx - 9 * s, my + 2 * s), size=(10 * s, 10 * s))
             Ellipse(pos=(mx + 4 * s, my - 12 * s), size=(7 * s, 7 * s))
-            # ground and tree line
-            Color(0.07, 0.09, 0.12, 1)
-            Rectangle(pos=(self.x, self.y), size=(W, horizon_y - self.y))
-            Color(0.04, 0.06, 0.09, 1)
-            for tx, th in self.trees:
-                Triangle(points=[X(tx), horizon_y, X(tx + 9), Y(HORIZON + th), X(tx + 18), horizon_y])
-            # road: stem + three branches
-            Color(0.17, 0.18, 0.23, 1)
-            Quad(points=[X(40), Y(0), X(320), Y(0), X(202), Y(JUNCTION + 7), X(158), Y(JUNCTION + 7)])
-            Quad(points=[X(158), Y(JUNCTION), X(202), Y(JUNCTION), X(184), Y(368), X(176), Y(368)])
-            Quad(points=[X(158), Y(262), X(180), Y(300), X(95), Y(376), X(40), Y(365)])
-            Quad(points=[X(202), Y(262), X(180), Y(300), X(265), Y(376), X(320), Y(365)])
-            # road edges
-            Color(0.45, 0.47, 0.55, 1)
-            for pts in ([40, 0, 158, 262], [320, 0, 202, 262], [158, 262, 40, 365],
-                        [202, 262, 320, 365], [180, 300, 95, 376], [180, 300, 265, 376],
-                        [158, JUNCTION, 176, 368], [202, JUNCTION, 184, 368]):
-                Line(points=[X(pts[0]), Y(pts[1]), X(pts[2]), Y(pts[3])], width=1.4 * s)
-            # centre dashes
-            Color(0.9, 0.82, 0.45, 0.9)
-            for k in range(9):
-                ya = JUNCTION * (1 - 0.82 ** k)
-                yb = JUNCTION * (1 - 0.82 ** (k + 0.45))
-                Line(points=[X(180), Y(ya), X(180), Y(yb)], width=max(1.0, (5 - 0.45 * k) * s))
-            for ya in (278, 306, 334):
-                Line(points=[X(180), Y(ya), X(180), Y(ya + 12)], width=1.6 * s)
+            Ellipse(pos=(mx - 14 * s, my - 14 * s), size=(5 * s, 5 * s))
+            # slow clouds
+            for cx, cy, cw, ch, sp in self.clouds:
+                px = ((cx + t * sp) % 1.3 - 0.15) * 400 - 20
+                py = 395 + cy * 150
+                Color(0.50, 0.28, 0.40, 0.33)
+                Ellipse(pos=(X(px), Y(py)), size=(cw * s, ch * s))
+                Color(0.60, 0.34, 0.42, 0.28)
+                Ellipse(pos=(X(px + cw * 0.18), Y(py + ch * 0.45)), size=(cw * 0.6 * s, ch * 0.9 * s))
+
+    def _chevron(self, x, y, ang, size, alpha, col=(1.0, 0.8, 0.35)):
+        X, Y = self.X, self.Y
+        s = self._metrics()[0]
+        ca, sa = math.cos(ang), math.sin(ang)
+        px, py = -sa, ca
+        back = size * 1.0
+        Color(col[0], col[1], col[2], alpha)
+        Line(points=[X(x - ca * back + px * size), Y(y - sa * back + py * size),
+                     X(x), Y(y),
+                     X(x - ca * back - px * size), Y(y - sa * back - py * size)],
+             width=max(1.2, 2.2 * s * clamp(size / 7.0, 0.5, 1.2)))
+
+    def _draw_fx(self):
+        s, ox, oy = self._metrics()
+        W, H = self.size
+        X, Y, t = self.X, self.Y, self.t
+        g = self._cv_fx
+        g.clear()
+        with g:
             # drifting fog
-            Color(0.8, 0.85, 0.9, 0.06)
+            Color(0.85, 0.80, 0.85, 0.06)
             Ellipse(pos=(X(-60 + 40 * math.sin(t * 0.25)), Y(300)), size=(300 * s, 70 * s))
             Ellipse(pos=(X(120 - 40 * math.sin(t * 0.2)), Y(330)), size=(300 * s, 60 * s))
-            # lamp posts
-            for lx in (70, 290):
-                Color(0.12, 0.12, 0.15, 1)
-                Line(points=[X(lx), Y(110), X(lx), Y(200)], width=3 * s)
-                glow = 0.14 + 0.05 * math.sin(t * 3 + lx)
-                for r, al in ((40, glow * .5), (26, glow), (14, glow * 2)):
-                    Color(1, .8, .4, al)
-                    Ellipse(pos=(X(lx) - r * s, Y(200) - r * s), size=(2 * r * s, 2 * r * s))
-                Color(1, .9, .6, 1)
-                Ellipse(pos=(X(lx) - 5 * s, Y(200) - 5 * s), size=(10 * s, 10 * s))
-            # signposts
-            Color(0.28, 0.18, 0.1, 1)
-            Line(points=[X(180), Y(368), X(180), Y(420)], width=4 * s)
-            Line(points=[X(64), Y(372), X(64), Y(384)], width=3 * s)
-            Line(points=[X(296), Y(372), X(296), Y(384)], width=3 * s)
-            Color(0.12, 0.13, 0.17, 1)
-            for bx in (24, 256):
-                RoundedRectangle(pos=(X(bx), Y(384)), size=(80 * s, 26 * s), radius=[6 * s])
-            # sign glow + bouncing arrow
-            pulse = 0.18 + 0.12 * math.sin(t * 3.0)
-            Color(1, .78, .35, pulse)
-            RoundedRectangle(pos=(X(88), Y(411)), size=(184 * s, 68 * s), radius=[16 * s])
-            bounce = 5 * math.sin(t * 4.0)
-            Color(1, .8, .35, 1)
-            Triangle(points=[X(170), Y(492 + bounce), X(190), Y(492 + bounce), X(180), Y(478 + bounce)])
+            Ellipse(pos=(X(-20 + 30 * math.sin(t * 0.15 + 1)), Y(350)), size=(420 * s, 40 * s))
+            # lamp light: cone on the road, glow, flicker
+            for lx_, ph in ((70, 0.0), (290, 1.7)):
+                fl = 0.5 + 0.5 * math.sin(t * 3 + ph) * 0.4 + 0.08 * math.sin(t * 17 + ph)
+                arm = 14 if lx_ < 180 else -14
+                hx, hyy = lx_ + arm, 202
+                Color(1, 0.82, 0.45, 0.05 * fl)
+                Triangle(points=[X(hx - 4), Y(hyy), X(hx + 4), Y(hyy), X(hx + (60 if lx_ < 180 else -60)), Y(110)])
+                Triangle(points=[X(hx - 4), Y(hyy), X(hx + 4), Y(hyy), X(hx + (20 if lx_ < 180 else -20)), Y(60)])
+                Color(1, 0.8, 0.4, 0.10 * fl)
+                Ellipse(pos=(X(hx + (36 if lx_ < 180 else -36) - 36), Y(106)), size=(72 * s, 12 * s))
+                for r, al in ((46, .06), (30, .10), (17, .22), (9, .5)):
+                    Color(1, 0.8, 0.4, al * (0.7 + 0.5 * fl))
+                    Ellipse(pos=(X(hx) - r * s, Y(hyy + 2) - r * s), size=(2 * r * s, 2 * r * s))
+                Color(1, 0.95, 0.72, 1)
+                Ellipse(pos=(X(hx) - 4.5 * s, Y(hyy + 2) - 4.5 * s), size=(9 * s, 9 * s))
+            # fireflies
+            for fx_, fy_, p1, p2 in self.flies:
+                x = lerp(-10, 370, fx_) + 14 * math.sin(t * 0.6 + p1)
+                y = 30 + fy_ * 300 + 10 * math.sin(t * 0.8 + p2)
+                lo, hi = (40 + 118 * y / 262.0, 320 - 118 * y / 262.0) if y < 262 else (60, 300)
+                if lo - 6 < x < hi + 6 and y < 262:
+                    continue
+                a = 0.5 + 0.5 * math.sin(t * 2.3 + p1 * 3)
+                Color(0.8, 1, 0.5, 0.10 * a)
+                Ellipse(pos=(X(x) - 7 * s, Y(y) - 7 * s), size=(14 * s, 14 * s))
+                Color(0.9, 1, 0.6, 0.35 + 0.6 * a)
+                Ellipse(pos=(X(x) - 1.5 * s, Y(y) - 1.5 * s), size=(3 * s, 3 * s))
+            # path guides while playing
+            if self.mode == "play" and self.state == "play":
+                self._draw_guides(s)
+            # START sign glow (title only)
+            if self.title_a > 0.02:
+                a = self.title_a
+                pulse = 0.18 + 0.12 * math.sin(t * 3.0)
+                Color(1, .78, .35, pulse * a)
+                RoundedRectangle(pos=(X(88), Y(411)), size=(184 * s, 68 * s), radius=[16 * s])
+                bounce = 5 * math.sin(t * 4.0)
+                Color(1, .8, .35, a)
+                Triangle(points=[X(170), Y(492 + bounce), X(190), Y(492 + bounce), X(180), Y(478 + bounce)])
             self._draw_hero(s, X, Y, t)
+            if self.fade > 0.003:
+                Color(0.02, 0.02, 0.04, self.fade)
+                Rectangle(pos=self.pos, size=self.size)
+
+    def _draw_guides(self, s):
+        t = self.t
+        X, Y = self.X, self.Y
+        a = self.hud_a
+        if self.stage == "stem":
+            pulse = 0.5 + 0.5 * math.sin(t * 4.0)
+            for key in ("left", "mid", "right"):
+                pts = BRANCHES[key]
+                if key == self.choice:
+                    wp = WEDGES[key]
+                    Color(1, 0.8, 0.35, (0.07 + 0.05 * pulse) * a)
+                    Quad(points=[X(wp[0][0]), Y(wp[0][1]), X(wp[2][0]), Y(wp[2][1]),
+                                 X(wp[3][0]), Y(wp[3][1]), X(wp[1][0]), Y(wp[1][1])])
+                    for k in range(4):
+                        f = (t * 0.45 + k / 4.0) % 1.0
+                        x, y, ang = poly_point(pts, 0.04 + 0.92 * f)
+                        al = math.sin(f * math.pi) ** 0.8
+                        self._chevron(x, y, ang, 4 + 7 * scale_at(y) * 3, 0.9 * al * a)
+                else:
+                    for f in (0.35, 0.6):
+                        x, y, ang = poly_point(pts, f)
+                        self._chevron(x, y, ang, 4 + 7 * scale_at(y) * 3, 0.22 * a, (0.9, 0.92, 1.0))
+        else:
+            pts = BRANCHES[self.choice]
+            f0 = self.hero_f()
+            for k in range(3):
+                f = f0 + (1 - f0) * ((t * 0.5 + k / 3.0) % 1.0)
+                x, y, ang = poly_point(pts, min(f, 0.98))
+                al = math.sin(((f - f0) / max(0.001, 1 - f0)) * math.pi) ** 0.8
+                self._chevron(x, y, ang, 4 + 7 * scale_at(y) * 3, 0.85 * al * a)
 
     def _draw_hero(self, s, X, Y, t):
-        """The detective, seen from behind, standing on the road."""
-        dy = math.sin(t * 2.2) * 1.6
-        sway = math.sin(t * 1.4) * 2.0
-        flutter = math.sin(t * 5.0) * 6.0
+        """The detective, seen from behind. He bobs, swings his arms and walks away."""
+        fx, fy, sc = self.hero_pos()
+        walk, ph = self.walk_amt, self.phase
+        fog = clamp((1 - sc) * 0.45, 0.0, 0.4)
+        fc = (0.36, 0.26, 0.30)
+
+        def col(r, g, b, a=1.0):
+            Color(lerp(r, fc[0], fog), lerp(g, fc[1], fog), lerp(b, fc[2], fog), a)
+
+        def P(lx, ly):
+            return X(fx + lx * sc), Y(fy + ly * sc)
+
+        def quad(*pts):
+            Quad(points=[v for p in pts for v in P(*p)])
+
+        def ell(lx, ly, w, h):
+            Ellipse(pos=P(lx, ly), size=(w * sc * s, h * sc * s))
+
+        def rect(lx, ly, w, h):
+            Rectangle(pos=P(lx, ly), size=(w * sc * s, h * sc * s))
+
+        sw = math.sin(ph)
+        bob = abs(sw) * 2.4 * walk + math.sin(t * 2.2) * 1.0 * (1 - walk)
+        lean = math.sin(t * 1.4) * 1.5 * (1 - walk) + sw * 1.6 * walk
+        lift_l = max(0.0, sw) * 7 * walk
+        lift_r = max(0.0, -sw) * 7 * walk
+        swing = sw * 7 * walk
+        tail = math.sin(ph + 1.0) * 2.6 * walk
+        flutter = math.sin(t * 5.0) * 5 + walk * (4 + math.sin(t * 9) * 3)
+        sh = 108 + bob            # shoulder height
+        hem = 38 + bob * 0.8
+
         # shadow
-        Color(0, 0, 0, 0.4)
-        Ellipse(pos=(X(148), Y(32)), size=(64 * s, 14 * s))
-        # legs
-        Color(0.11, 0.11, 0.15, 1)
-        Rectangle(pos=(X(166), Y(40)), size=(11 * s, 46 * s))
-        Rectangle(pos=(X(183), Y(40)), size=(11 * s, 46 * s))
+        Color(0, 0, 0, 0.40 * (1 - fog))
+        ell(-34, -8, 68, 15)
+        # legs and shoes
+        for side, lift in ((-1, lift_l), (1, lift_r)):
+            x = side * 8.5
+            hip = 52 + bob
+            col(0.10, 0.10, 0.14)
+            quad((x - 6, hip), (x + 6, hip), (x + 5, lift + 5), (x - 5, lift + 5))
+            col(0.22, 0.14, 0.09)
+            ell(x - 8, lift - 2, 16, 9)
+            col(0.09, 0.06, 0.05)
+            ell(x - 8, lift - 2, 16, 3)
         # coat
-        Color(0.55, 0.40, 0.25, 1)
-        Quad(points=[X(150 + sway * .5), Y(76 + dy), X(210 + sway * .5), Y(76 + dy),
-                     X(202), Y(148 + dy), X(158), Y(148 + dy)])
-        Color(0.46, 0.33, 0.20, 1)
-        Rectangle(pos=(X(147), Y(96 + dy)), size=(12 * s, 52 * s))
-        Rectangle(pos=(X(201), Y(96 + dy)), size=(12 * s, 52 * s))
-        Rectangle(pos=(X(155), Y(110 + dy)), size=(50 * s, 6 * s))
-        Color(0.35, 0.25, 0.15, 1)
-        Line(points=[X(180), Y(78 + dy), X(180), Y(148 + dy)], width=1.5 * s)
-        # scarf with fluttering tail
-        Color(0.82, 0.14, 0.16, 1)
-        Rectangle(pos=(X(160), Y(147 + dy)), size=(40 * s, 9 * s))
-        Quad(points=[X(194), Y(150 + dy), X(202), Y(146 + dy),
-                     X(224 + flutter), Y(126 + dy), X(214 + flutter), Y(130 + dy)])
-        # head and hair
-        Color(0.12, 0.09, 0.08, 1)
-        Ellipse(pos=(X(167), Y(155 + dy)), size=(26 * s, 28 * s))
-        # fedora
-        Color(0.18, 0.14, 0.12, 1)
-        Ellipse(pos=(X(156), Y(177 + dy)), size=(48 * s, 11 * s))
-        Quad(points=[X(166), Y(181 + dy), X(194), Y(181 + dy), X(192), Y(199 + dy), X(168), Y(199 + dy)])
-        Ellipse(pos=(X(168), Y(195 + dy)), size=(24 * s, 9 * s))
-        Color(0.75, 0.12, 0.14, 1)
-        Rectangle(pos=(X(166), Y(182 + dy)), size=(28 * s, 4 * s))
+        col(0.55, 0.40, 0.25)
+        quad((-30 + tail + lean * 0.3, hem), (30 + tail + lean * 0.3, hem), (22 + lean, sh), (-22 + lean, sh))
+        col(0.47, 0.34, 0.21)
+        quad((-30 + tail + lean * 0.3, hem), (-19 + tail * 0.5, hem), (-17 + lean, sh), (-22 + lean, sh))
+        quad((19 + tail * 0.5, hem), (30 + tail + lean * 0.3, hem), (22 + lean, sh), (17 + lean, sh))
+        col(0.35, 0.25, 0.15)
+        rect(-26 + lean * 0.5, 76 + bob * 0.9, 52, 5)
+        Line(points=[X(fx + lean * sc * 0.4), Y(fy + (hem + 3) * sc), X(fx + lean * sc), Y(fy + (sh - 4) * sc)],
+             width=max(1.0, 1.6 * sc * s))
+        col(0.88, 0.74, 0.52, 0.35)
+        Line(points=[X(fx + (22 + lean) * sc), Y(fy + sh * sc), X(fx + (30 + tail + lean * 0.3) * sc), Y(fy + hem * sc)],
+             width=max(1.0, 1.4 * sc * s))
+        # arms (swing opposite to the legs)
+        for side, sg in ((-1, swing), (1, -swing)):
+            hy_ = 70 + bob + sg
+            ox_ = side * 22 + lean
+            col(0.46, 0.33, 0.20)
+            quad((ox_ + side * 9, sh - 3), (ox_ - side * 2, sh - 3), (ox_ - side * 1, hy_), (ox_ + side * 11, hy_))
+            col(0.74, 0.57, 0.46)
+            ell(ox_ + side * 5 - 4.5, hy_ - 8, 9, 9)
+        # neck, scarf and its tails
+        col(0.70, 0.53, 0.42)
+        rect(-6 + lean, sh - 2, 12, 9)
+        col(0.82, 0.14, 0.16)
+        rect(-21 + lean, sh - 1, 42, 9)
+        quad((14 + lean, sh + 1), (22 + lean, sh - 3), (44 + flutter, sh - 24), (34 + flutter, sh - 20))
+        col(0.62, 0.10, 0.12)
+        quad((17 + lean, sh + 3), (25 + lean, sh - 1), (47 + flutter * 1.1, sh - 18), (38 + flutter * 1.1, sh - 14))
+        # head, hair, fedora
+        col(0.12, 0.09, 0.08)
+        ell(-13 + lean, sh + 7, 26, 28)
+        col(0.19, 0.145, 0.12)
+        ell(-24 + lean, sh + 29, 48, 11)
+        col(0.07, 0.06, 0.06, 0.55)
+        ell(-21 + lean, sh + 28, 42, 5)
+        col(0.19, 0.145, 0.12)
+        quad((-14 + lean, sh + 33), (14 + lean, sh + 33), (12 + lean, sh + 51), (-12 + lean, sh + 51))
+        ell(-12 + lean, sh + 46, 24, 9)
+        col(0.27, 0.21, 0.17)
+        quad((4 + lean, sh + 34), (14 + lean, sh + 33), (12 + lean, sh + 51), (6 + lean, sh + 49))
+        col(0.76, 0.12, 0.14)
+        rect(-14 + lean, sh + 34, 28, 4)
 
-
-class GameScreen(Screen):
-    """Placeholder for the real game. Back returns to the title."""
-
-    def __init__(self, on_back, **kw):
-        super().__init__(**kw)
-        root = FloatLayout()
-        with root.canvas.before:
-            Color(0.05, 0.05, 0.08, 1)
-            self._bg = Rectangle(pos=root.pos, size=root.size)
-        root.bind(pos=lambda w, v: setattr(self._bg, "pos", v),
-                  size=lambda w, v: setattr(self._bg, "size", v))
-        root.add_widget(Label(text="Chapter 1\ncoming soon", font_size=34, halign="center",
-                              color=(1, 0.93, 0.8, 1), pos_hint={"center_x": .5, "center_y": .55}))
-        back = StartSign(text="BACK", bold=True, font_size=22, color=(1, .93, .75, 1),
-                         size_hint=(.5, .08), pos_hint={"center_x": .5, "center_y": .3},
-                         halign="center", valign="middle")
-        back.bind(on_release=lambda *a: on_back())
-        root.add_widget(back)
-        self.add_widget(root)
+    # ----- hooks the app uses -------------------------------------------
+    def go_back(self):
+        """Android back key. Returns True if it did something."""
+        if self.close_popup():
+            return True
+        if self.mode == "play":
+            self.exit_play()
+            return True
+        return False
 
 
 class CrossroadsApp(App):
@@ -381,25 +973,10 @@ class CrossroadsApp(App):
             Window.size = (360, 640)
         Window.clearcolor = (0.03, 0.04, 0.1, 1)
         Window.bind(on_keyboard=self._on_key)
-        self.sm = ScreenManager(transition=FadeTransition(duration=0.35))
-        home = Screen(name="title")
-        self.title_scene = TitleScene(on_start=self.start_game)
-        home.add_widget(self.title_scene)
-        self.sm.add_widget(home)
-        self.sm.add_widget(GameScreen(on_back=self.back_to_title, name="game"))
-        return self.sm
-
-    def start_game(self):
-        self.sm.current = "game"
-
-    def back_to_title(self):
-        self.sm.current = "title"
+        self.scene = RoadScene()
+        return self.scene
 
     def _on_key(self, window, key, *args):
-        if key == 27 and self.title_scene.close_popup():
-            return True
-        if key == 27 and self.sm.current == "game":   # Android back button / Esc
-            self.back_to_title()
-            return True
+        if key == 27:                       # Android back button / Esc
+            return self.scene.go_back()
         return False
-
